@@ -1,4 +1,5 @@
 # Fight Club GTA6
+**Must have ViceHook & VISE installed**
 Fight Club mod for GTA 6
 <img width="1087" height="605" alt="CapCut_PRBSeux0li" src="https://github.com/user-attachments/assets/3e7f09f1-4e58-46d3-b62a-c40ebc1551fa" />
 <img width="1088" height="611" alt="CapCut_beLaVJla4N" src="https://github.com/user-attachments/assets/3d1d769e-3f7d-45d5-b59d-0377b11ad14c" />

@@ -1,0 +1,10 @@
+{
+  "author": "",
+  "build": "1.0.2.1",
+  "description": "Adds the Fight Club label used by the map marker.",
+  "files": [
+    "data.rpf/8410e9bb60b98d7e.rpf/0691181643bace08.zldbmt.json"
+  ],
+  "name": "FightClubMapIndexLabel",
+  "version": "1.0"
+}

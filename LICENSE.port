@@ -1,0 +1,16 @@
+The wallet code in src/fightclub.cpp (namespace wallet) is a port of
+Kerosene's src/wallet.cpp:
+
+  MIT License — Copyright (c) 2026 ACDevkit and the Kerosene contributors
+  (https://github.com/ACDevkit/Kerosene)
+
+  The payment method inside it is worldsmith's (worldsmithh and the
+  worldsmith contributors, GPL-3.0-or-later), with addresses found in
+  1.0.2.1 by woxa99 (pull request #20); the address checks follow
+  KillianG/gta6-mod-sdk and letilav0/VISE (both MIT).
+
+Adaptations for this plugin: the Kerosene framework dependencies
+(util::log/fmt, the Ped and game:: helpers, the worker fiber) were replaced
+with ViceHook's SDK equivalents (logLine, getGameBase, script fibers with
+WAIT); the bank and stash buckets and the credit/cashOf path were removed —
+only the player wallet's read/add/set is kept.

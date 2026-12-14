@@ -1,0 +1,85 @@
+// Generates Fight Club's challenger pool: src/challenger_pool.inc (or the path given as the first argument).
+//
+// Sources: Kerosene data/peds.txt (category|model), NativeDB's ped_models.tsv (model name -> 64-bit key) and,
+// when present, the vi-data ped catalog (tools/map-inspect/vidata/peds.json: the game's own tags per model).
+// Rules, in order:
+//   1. Only Kerosene's "Mission & Other" and "Story Characters" categories. "Police & Law" is never used, nor
+//      are gangs, service workers, ambient peds, animals or the protagonists.
+//   2. No law or security name stems (the same list as isPoliceChallenger() in fightclub.cpp).
+//   3. No non-combatants: nothing the catalog tags as a kid or as a protected ped. The game shields those
+//      story characters: it won't let the player target them and they run instead of fighting (cs_kat ran
+//      from the ring the moment it spawned; FightClub log, 2026-12-14 08:48).
+//   4. Nothing in kExcluded: abbreviated kit names a name check can't classify. Most are police-scene kits
+//      (cop down, DUI stop, raid, freeway patrol ...) or were caught in game in the police relationship group;
+//      the rest can't be used as a fighter (a baby, a null model). The kid and protected peds are listed here
+//      too, for when the catalog file is missing.
+// The runtime COP-group check in fightclub.cpp (isLawEnforcerPed) is the last line of defence for any kit this
+// file can't identify: ViceHook.log names every model it rejects, so add that name to kExcluded here.
+const fs = require("fs");
+const path = require("path");
+
+const sources = "C:/Users/jamal/AppData/Local/AmericasLauncher/sources";
+const outPath = process.argv[2] || path.join(__dirname, "src", "challenger_pool.inc");
+
+const kCategories = new Set(["Mission & Other", "Story Characters"]);
+// Story characters first, then the mission peds, each group by name (the order the pool has always had).
+const kCategoryRank = ["Story Characters", "Mission & Other"];
+const kLawStems = ["cop", "polic", "sheriff", "trooper", "swat", "marshal", "fbi", "lawman",
+                   "deputy", "ranger", "secur", "guard", "agent", "prison", "penitenti"];
+const kExcluded = new Set([
+    "com_show_trailer_m_00",  // the game creates it in the COP relationship group (FightClub log, 2026-12-13)
+    "css_rmdppk_f_00", "css_rmdppk_m_00",  // caught in game in the COP group (FightClub log, 2026-12-14)
+    "cs_kat", "cs_rafanavarro",  // a protected ped and a kid in the catalog: see rule 3
+    "cs_kat_baby", "cs_null", "cs_statewide_attorney",
+    "ho_par_holpo_f_00", "ho_par_holpo_m_00", "ho_par_holpo_m_01",
+    "ie_armcr_m_00", "ie_armcr_m_01", "ie_ccrash_m_00", "ie_cflee_f_00", "ie_cflee_m_00",
+    "ie_cpdwn_f_00", "ie_cpdwn_f_01", "ie_cpdwn_m_00", "ie_cpdwn_m_01", "ie_cpdwn_m_02",
+    "ie_crmfl_f_00", "ie_csout_f_00", "ie_csout_m_00", "ie_duist_f_00", "ie_duist_m_00",
+    "ie_duit_f_00", "ie_duit_m_00", "ie_frwyc_f_00", "ie_frwyc_m_00", "ie_fwypr_f_00",
+    "ie_fwypr_m_00", "ie_polcc_m_00", "ie_sepco_f_00", "ie_sepco_m_00", "ie_sraid_f_00",
+    "ie_sraid_m_00", "ie_sraig_f_00", "ie_sraig_f_01", "ie_sraig_m_00", "ie_vrpo_m_00",
+]);
+
+// The game's own tags per model, for rule 3. Optional: without the file only the names in kExcluded cover it.
+const catalogPath = path.join(__dirname, "..", "map-inspect", "vidata", "peds.json");
+const nonCombatants = new Set();
+try {
+  for (const kit of JSON.parse(fs.readFileSync(catalogPath, "utf8")).kits) {
+    const tags = kit.tags || {};
+    if ((tags.PedType || []).includes("kid") || tags.protected_ped) nonCombatants.add(kit.name);
+  }
+} catch {
+  console.log("warning: ped catalog not read (" + catalogPath + "): kid and protected peds are only filtered by name");
+}
+
+const keys = new Map();
+for (const line of fs.readFileSync(sources + "/scripthook-vi/nativedb/db/1794606036/names/ped_models.tsv", "utf8").split("\n").slice(1)) {
+  const [name, key] = line.split("\t");
+  // The key is 0x + 16 hex digits; keep the "0x" prefix lowercase and the digits uppercase, as in the pool.
+  if (name && key) keys.set(name.trim(), "0x" + key.trim().slice(2).toUpperCase());
+}
+
+const rows = [];
+let byLawStem = 0, byNonCombatant = 0, byExcluded = 0;
+for (const line of fs.readFileSync(sources + "/kerosene/data/peds.txt", "utf8").split("\n")) {
+  if (!line || line.startsWith("#")) continue;
+  const bar = line.indexOf("|");
+  const category = line.slice(0, bar), name = line.slice(bar + 1).trim();
+  if (!kCategories.has(category) || !keys.has(name)) continue;
+  const lower = name.toLowerCase();
+  if (kLawStems.some(stem => lower.includes(stem))) { ++byLawStem; continue; }
+  if (nonCombatants.has(name)) { ++byNonCombatant; continue; }
+  if (kExcluded.has(name)) { ++byExcluded; continue; }
+  rows.push({ key: keys.get(name), name, rank: kCategoryRank.indexOf(category) });
+}
+rows.sort((a, b) => a.rank - b.rank || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+const text = "// GENERATED by genpool.js from Kerosene data/peds.txt (Mission & Other + Story Characters only: no\n"
+           + "// Police & Law, gangs, service, ambient or animal models) intersected with NativeDB 1794606036\n"
+           + "// ped_models.tsv 64-bit model keys.\n"
+           + "static const OpponentModel kChallengerModels[] = {\n"
+           + rows.map(r => `    { ${r.key}ull, "${r.name}" },`).join("\n") + "\n};\n";
+fs.writeFileSync(outPath, text);
+console.log("challenger pool:", rows.length, "models (dropped", byLawStem, "by law name stem,", byNonCombatant,
+            "as kid or protected peds,", byExcluded, "from the excluded list)");
+console.log("wrote", outPath);

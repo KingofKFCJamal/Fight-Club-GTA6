@@ -19,6 +19,7 @@
 // Everything logs to ViceHook.log (logLine) so any issue is traceable.
 
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -581,194 +582,56 @@ Result apply(bool absolute, int64_t v, int64_t* beforeOut, int64_t* afterOut) {
 }  // namespace wallet
 
 // ============================================================================
-// GTA VI's native HUD toast (type-11 toast following VISE's GameUI bridge).
-// ============================================================================
-namespace gameHud {
 
-constexpr uint32_t kManagerRva = 0x01390610u;
-constexpr uint32_t kPostRva = 0x01CA1CD0u;
-constexpr uint32_t kAllocateRva = 0x04F97130u;
-constexpr uint32_t kSetStringRva = 0x00C1B970u;
-constexpr uint32_t kLockRva = 0x00004B40u;
-constexpr uint32_t kUnlockRva = 0x04D9DAB0u;
-constexpr uint32_t kToastCtorRva = 0x05A7A130u;
-constexpr uint32_t kUiLockRva = 0x0AAD44E0u;
-constexpr size_t kToastRecordSize = 0x68u;
-constexpr size_t kToastTextOffset = 0x60u;
 
-using ManagerFn = void* (__fastcall*)();
-using PostFn = uint32_t (__fastcall*)(void*, uint32_t, void*);
-using AllocateFn = void* (__fastcall*)(uint64_t);
-using SetStringFn = void (__fastcall*)(void*, const char*);
-using LockFn = void (__fastcall*)(void*);
-using ToastCtorFn = void* (__fastcall*)(void*);
-
-static uint64_t g_base = 0;
-static int g_checked = 0;
-static bool g_ready = false;
-static bool g_faulted = false;
-
-static bool matches(uint32_t rva, const uint8_t* bytes, const uint8_t* mask, size_t count) {
-    uint8_t current[16] = {};
-    if (count > sizeof current || !wallet::peek(g_base + rva, current, count)) return false;
-    for (size_t i = 0; i < count; ++i)
-        if (mask[i] && current[i] != bytes[i]) return false;
-    return true;
-}
-
-static bool bind() {
-    if (g_checked) return g_ready;
-    g_checked = 1;
-    g_base = reinterpret_cast<uint64_t>(getGameBase());
-    uint32_t pe = 0, stamp = 0, imageSize = 0;
-    if (!g_base || !wallet::peek(g_base + 0x3C, &pe, sizeof pe) || pe < 0x40 || pe > 0x1000 ||
-        !wallet::peek(g_base + pe + 8, &stamp, sizeof stamp) ||
-        !wallet::peek(g_base + pe + 0x18 + 0x38, &imageSize, sizeof imageSize) ||
-        stamp != 1794606036u || imageSize != wallet::kImageSize ||
-        kUiLockRva >= imageSize || kUiLockRva + sizeof(uint64_t) > imageSize) {
-        logLine("FightClub HUD: unsupported game image; native toast disabled");
-        return false;
-    }
-
-    static const uint8_t manager[] = {0x48,0x8B,0x05,0,0,0,0,0xC3};
-    static const uint8_t managerMask[] = {1,1,1,0,0,0,0,1};
-    static const uint8_t post[] = {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x38,0x4C,0x89,0xC6,0x45,0x8B,0x40,0x34};
-    static const uint8_t postMask[] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
-    static const uint8_t alloc[] = {0xBA,0x10,0x00,0x00,0x00,0xE9};
-    static const uint8_t allocMask[] = {1,1,1,1,1,1};
-    static const uint8_t setString[] = {0x56,0x57,0x48,0x83,0xEC,0x28,0x48,0x89,0xCE,0x48,0x89,0xD1,0xBA,0xFF,0xFF,0xFF};
-    static const uint8_t setStringMask[] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
-    static const uint8_t lock[] = {0x41,0x57,0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0x8B,0x69,0x1C};
-    static const uint8_t lockMask[] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
-    static const uint8_t unlock[] = {0x48,0x8B,0x01,0xFF,0x49,0x10,0x75,0x2A,0x49,0xB8,0,0,0,0,0xFF,0xFF};
-    static const uint8_t unlockMask[] = {1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,1};
-    static const uint8_t ctor[] = {0x56,0x48,0x83,0xEC,0x20,0xBA,0x0B,0,0,0,0x48,0x89,0xCE,0xE8};
-    static const uint8_t ctorMask[] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1};
-    g_ready = matches(kManagerRva, manager, managerMask, sizeof manager) &&
-              matches(kPostRva, post, postMask, sizeof post) &&
-              matches(kAllocateRva, alloc, allocMask, sizeof alloc) &&
-              matches(kSetStringRva, setString, setStringMask, sizeof setString) &&
-              matches(kLockRva, lock, lockMask, sizeof lock) &&
-              matches(kUnlockRva, unlock, unlockMask, sizeof unlock) &&
-              matches(kToastCtorRva, ctor, ctorMask, sizeof ctor);
-    if (!g_ready) logLine("FightClub HUD: 1.0.2.1 HUD signature mismatch; native toast disabled");
-    else logLine("FightClub HUD: bound to the game's native toast UI");
-    return g_ready;
-}
-
-static bool postToast(const char* text) {
-    if (g_faulted || !bind() || !text || !text[0]) return false;
-    void* uiLock = reinterpret_cast<void*>(g_base + kUiLockRva);
-    void* manager = nullptr;
-    void* record = nullptr;
-    volatile LONG locked = 0;
-    volatile LONG posted = 0;
-    __try {
-        reinterpret_cast<LockFn>(g_base + kLockRva)(uiLock);
-        locked = 1;
-        manager = reinterpret_cast<ManagerFn>(g_base + kManagerRva)();
-        if (manager) {
-            record = reinterpret_cast<AllocateFn>(g_base + kAllocateRva)(kToastRecordSize);
-            if (record) {
-                reinterpret_cast<ToastCtorFn>(g_base + kToastCtorRva)(record);
-                *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(record) + 0x34) = 0x68;
-                *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(record) + 0x38) = 0;
-                *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(record) + 0x3C) = 0;
-                *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(record) + 0x40) = 0;
-                *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(record) + 0x48) = 11;
-                *reinterpret_cast<float*>(static_cast<uint8_t*>(record) + 0x4C) = 5.0f;
-                reinterpret_cast<SetStringFn>(g_base + kSetStringRva)(
-                    static_cast<uint8_t*>(record) + kToastTextOffset, text);
-                posted = reinterpret_cast<PostFn>(g_base + kPostRva)(manager, 11, record) != 0;
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_faulted = true;
-        logLine("FightClub HUD: native toast faulted; disabled for this session");
-    }
-    if (locked) {
-        __try {
-            reinterpret_cast<LockFn>(g_base + kUnlockRva)(uiLock);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            g_faulted = true;
-            logLine("FightClub HUD: native toast unlock faulted; disabled for this session");
-        }
-    }
-    return posted != 0 && !g_faulted;
-}
-
-// Custom map blip display name — uses the exact 4 engine helpers invoked by
-// SET_BLIP_NAME_TO_PLAYER_NAME (0x044C2970) and 0x6D506409F43F5177 (0x044BC6E0)
-// in Xbox Series build 1.0.2.1 under the same UI lock.
-constexpr uint32_t kLookupBlipRva   = 0x015446D0u;
-constexpr uint32_t kMakeLabelRva    = 0x0375E010u;
-constexpr uint32_t kSetBlipLabelRva = 0x00C1B770u;
-constexpr uint32_t kDestroyLabelRva = 0x00C1B950u;
-
-using LookupBlipFn   = void* (__fastcall*)(int);
-using MakeLabelFn    = void* (__fastcall*)(void*, const char*, uint8_t);
-using SetBlipLabelFn = void  (__fastcall*)(void*, void*);
-using DestroyLabelFn = void  (__fastcall*)(void*);
-
-static int  g_blipNameChecked = 0;
-static bool g_blipNameReady   = false;
-static bool g_blipNameFaulted = false;
-
-static bool bindBlipName() {
-    if (g_blipNameChecked) return g_blipNameReady;
-    g_blipNameChecked = 1;
-    if (!bind()) return false;
-    static const uint8_t lookup[]  = {0x56,0x48,0x83,0xEC,0x20,0x89,0xCE,0xE8,0x64,0x44,0x98,0x03};
-    static const uint8_t make[]    = {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x48,0x89,0xD6};
-    static const uint8_t setLbl[]  = {0x56,0x57,0x53,0x48,0x83,0xEC,0x20,0x8A,0x81,0x4B,0x01,0x00};
-    static const uint8_t destroy[] = {0x56,0x48,0x83,0xEC,0x20,0x31,0xD2,0x48,0x89,0xCE,0xE8,0x11};
-    static const uint8_t all12[]   = {1,1,1,1,1,1,1,1,1,1,1,1};
-    g_blipNameReady = matches(kLookupBlipRva, lookup, all12, 12) &&
-                      matches(kMakeLabelRva, make, all12, 12) &&
-                      matches(kSetBlipLabelRva, setLbl, all12, 12) &&
-                      matches(kDestroyLabelRva, destroy, all12, 12);
-    logLine(g_blipNameReady ? "FightClub HUD: bound blip label setter"
-                            : "FightClub HUD: blip label signature mismatch; keeping default blip name");
-    return g_blipNameReady;
-}
-
-static bool setBlipName(int blipId, const char* text) {
-    if (!blipId || !text || !text[0] || g_blipNameFaulted || !bindBlipName()) return false;
-    void* uiLock = reinterpret_cast<void*>(g_base + kUiLockRva);
-    volatile LONG locked = 0;
-    volatile LONG ok = 0;
-    __try {
-        reinterpret_cast<LockFn>(g_base + kLockRva)(uiLock);
-        locked = 1;
-        void* blipObj = reinterpret_cast<LookupBlipFn>(g_base + kLookupBlipRva)(blipId);
-        if (blipObj) {
-            alignas(16) uint8_t label[0x20] = {};
-            reinterpret_cast<MakeLabelFn>(g_base + kMakeLabelRva)(label, text, 1);
-            reinterpret_cast<SetBlipLabelFn>(g_base + kSetBlipLabelRva)(blipObj, label);
-            reinterpret_cast<DestroyLabelFn>(g_base + kDestroyLabelRva)(label);
-            ok = 1;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_blipNameFaulted = true;
-        logLine("FightClub HUD: blip label setter faulted; disabled for this session");
-    }
-    if (locked) {
-        __try {
-            reinterpret_cast<LockFn>(g_base + kUnlockRva)(uiLock);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            g_blipNameFaulted = true;
-            logLine("FightClub HUD: blip label unlock faulted; disabled for this session");
-        }
-    }
-    return ok != 0 && !g_blipNameFaulted;
-}
-
-}  // namespace gameHud
+struct HudNotice {
+    const char* title = "FIGHT CLUB";
+    uint32_t accent = 0xFF579EFFu;
+    uint64_t until = 0;
+    int lineCount = 0;
+    char lines[7][48]{};
+};
+static HudNotice g_notices[3];
+static int g_noticeCount = 0;
 
 static bool notifyPlayer(const char* text) {
-    if (gameHud::postToast(text)) return true;
-    showNotification(text);
-    return false;
+    if (!text || !text[0]) return false;
+    if (g_noticeCount == 3) {
+        g_notices[0] = g_notices[1];
+        g_notices[1] = g_notices[2];
+        --g_noticeCount;
+    }
+    HudNotice n{};
+    std::string message(text);
+    if (message.find("Survival") != std::string::npos || message.find("SURVIVAL") != std::string::npos) {
+        n.title = "SURVIVAL";
+        n.accent = 0xE65B83FFu;
+    } else if (message.find("payout") != std::string::npos || message.find("wager") != std::string::npos) {
+        n.title = "WAGER";
+        n.accent = 0xF5B942FFu;
+    } else if (message.find("Wave") != std::string::npos || message.find("wave") != std::string::npos ||
+               message.find("Fighter") != std::string::npos) {
+        n.title = "WAVE UPDATE";
+        n.accent = 0x51E6D3FFu;
+    }
+    // Strip the repeated product prefix when the panel already supplies it.
+    if (message.compare(0, 12, "Fight Club: ") == 0) message.erase(0, 12);
+    else if (message.compare(0, 10, "Survival: ") == 0) message.erase(0, 10);
+    size_t offset = 0;
+    while (offset < message.size() && n.lineCount < 7) {
+        size_t end = (std::min)(offset + size_t(36), message.size());
+        if (end < message.size()) {
+            const size_t space = message.rfind(' ', end);
+            if (space != std::string::npos && space > offset) end = space;
+        }
+        const std::string line = message.substr(offset, end - offset);
+        snprintf(n.lines[n.lineCount++], sizeof n.lines[0], "%s", line.c_str());
+        offset = end;
+        while (offset < message.size() && message[offset] == ' ') ++offset;
+    }
+    n.until = GetTickCount64() + 3500 + 650 * n.lineCount;
+    g_notices[g_noticeCount++] = n;
+    return true;
 }
 
 // ============================================================================
@@ -962,6 +825,7 @@ static uint64_t g_careerLosses = 0;
 static uint64_t g_careerKnockouts = 0;
 static int      g_careerBestTier = 1;
 static int      g_careerBestSurvivalWave = 0;
+static uint64_t g_careerExpandedUntil = 0;
 static int      g_activeVenue = -1;
 static bool     g_bookerPrompted = false;
 static bool     g_careerPrompted = false;
@@ -1177,6 +1041,7 @@ static void recordCareerLoss() {
 }
 
 static void showCareerRecord() {
+    g_careerExpandedUntil = GetTickCount64() + 8000;
     char line[192];
     snprintf(line, sizeof line,
              "Career Record — W %llu | L %llu | KOs %llu | Best Tier %d | Best Survival Wave %d",
@@ -1184,7 +1049,7 @@ static void showCareerRecord() {
              static_cast<unsigned long long>(g_careerLosses),
              static_cast<unsigned long long>(g_careerKnockouts),
              g_careerBestTier, g_careerBestSurvivalWave);
-    notifyPlayer(line);
+    logLine(line);
 }
 
 static void deleteEntity(Entity& e) {
@@ -1311,14 +1176,12 @@ static void ensureVenueBlips() {
             // This alone does not register a row in the Activities provider.
             _0xDDBB343E2839E45E(b, static_cast<int>(kFightClubLabelKey));
             WAIT(0);
-            const bool named = gameHud::setBlipName(b, "Fight Club");
             g_blipId[i] = b;
             changed = true;
             char line[224];
-            snprintf(line, sizeof line, "FightClub map marker: %s blip %d (coordinate-native; Activity-base style; objective-style overlay; fist sprite; label key %08X) at (%.1f, %.1f, %.1f) [style overlay %s; label %s]",
+            snprintf(line, sizeof line, "FightClub map marker: %s blip %d (coordinate-native; Activity-base style; objective-style overlay; fist sprite; label key %08X) at (%.1f, %.1f, %.1f) [style overlay %s]",
                      kVenues[i].name, b, kFightClubLabelKey, at.x, at.y, at.z,
-                     pinkStyleAdded ? "accepted" : "rejected",
-                     named ? "Fight Club" : "default");
+                     pinkStyleAdded ? "accepted" : "rejected");
             logLine(line);
         }
     }
@@ -2044,7 +1907,6 @@ static bool spawnWave(const Venue& v, const Ped& me, int tier, int waveNum, int 
                  waveNum, totalWaves, g_fighterCount, armedCount);
     }
     logLine(msg);
-    notifyPlayer(msg);
     return true;
 }
 
@@ -2586,6 +2448,261 @@ static void clearDownedFighters(uint64_t now) {
     }
 }
 
+// Host panels use the same colors and pixel based layout as Rampages' HUD.
+namespace hostHud {
+constexpr uint32_t ink = 0x101122F5u, bar = 0x22243BF8u, line = 0x3C3D57FFu;
+constexpr uint32_t white = 0xFFF9F2FFu, muted = 0xC2C5DAFFu;
+struct Bounds { float x, y, w, h; };
+struct Frame {
+    float aspect = 16.0f / 9.0f, scale = 1.0f / 1080.0f;
+    Bounds used[kVenueCount + 2]{};
+    int count = 0;
+    Frame() {
+        static float cachedAspect = 16.0f / 9.0f;
+        static uint64_t nextCheck = 0;
+        const uint64_t now = GetTickCount64();
+        if (now >= nextCheck) {
+            nextCheck = now + 1000;
+            HWND window = GetForegroundWindow();
+            DWORD pid = 0;
+            RECT r{};
+            if (window && GetWindowThreadProcessId(window, &pid) && pid == GetCurrentProcessId() &&
+                GetClientRect(window, &r) && r.right > 0 && r.bottom > 0)
+                cachedAspect = float(r.right) / float(r.bottom);
+        }
+        aspect = cachedAspect;
+        scale = (std::min)(1.0f / 1080.0f, aspect / 460.0f);
+    }
+    bool overlaps(const Bounds& a) const {
+        for (int i = 0; i < count; ++i) {
+            const Bounds& b = used[i];
+            if (a.x < b.x + b.w + .004f && a.x + a.w + .004f > b.x &&
+                a.y < b.y + b.h + .004f && a.y + a.h + .004f > b.y) return true;
+        }
+        return false;
+    }
+};
+struct Panel {
+    Bounds b{};
+    float scale = 0, aspect = 1;
+    uint32_t accent = 0;
+    bool valid = false;
+    float px(float n) const { return n * scale / aspect; }
+    void rect(float x, float y, float w, float h, uint32_t color) const {
+        drawRect(b.x + px(x), b.y + y * scale, px(w), h * scale, color);
+    }
+    void text(const char* s, float x, float y, float size, uint32_t color, int align = 0) const {
+        drawText(s, b.x + px(x), b.y + y * scale, size * scale, color, align);
+    }
+    Panel(Frame& frame, const Ped& host, const Vector3& player, const char* title,
+          const char* tag, uint32_t color, float height) : scale(frame.scale), aspect(frame.aspect), accent(color) {
+        if (!host.valid() || !DOES_ENTITY_EXIST(host) || !ENTITY::IS_ENTITY_ON_SCREEN(host)) return;
+        Vector3 pos = GET_ENTITY_COORDS(host, FALSE);
+        const float dz = pos.z - player.z;
+        if (dist2DSq(pos.x, pos.y, player.x, player.y) + dz * dz > 18.0f * 18.0f) return;
+        pos.z += 1.3f;
+        float x = 0, y = 0;
+        if (!GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD(pos, reinterpret_cast<Any>(&x), reinterpret_cast<Any>(&y)) ||
+            x < 0 || x > 1 || y < 0 || y > 1) return;
+        const float w = px(300), h = height * scale;
+        b = { (std::clamp)(x - w * .5f, .012f, .988f - w), (std::max)(.012f, y - .01f - h), w, h };
+        // Move overlapping panels upward, then sideways if the top edge is reached.
+        for (int attempt = 0; frame.overlaps(b) && attempt < kVenueCount + 2; ++attempt) {
+            if (b.y - h - .006f >= .012f) b.y -= h + .006f;
+            else {
+                const float right = b.x + w + .006f, left = b.x - w - .006f;
+                b.x = right + w <= .988f ? right : (std::max)(.012f, left);
+                b.y = .012f;
+            }
+        }
+        if (frame.overlaps(b) || b.y + h > .988f || frame.count >= kVenueCount + 2) return;
+        frame.used[frame.count++] = b;
+        valid = true;
+        rect(3, 5, 300, height, 0x070815AAu);
+        rect(0, 0, 300, height, ink);
+        rect(0, 0, 300, 4, accent);
+        rect(0, 4, 300, 34, bar);
+        text(title, 14, 10, 20, accent);
+        text(tag, 286, 12, 15, white, 2);
+    }
+    void row(float y, const char* label, const char* value) const {
+        text(label, 14, y, 18, muted);
+        text(value, 286, y - 1, 20, white, 2);
+    }
+    void key(float y, const char* action, bool isNearby) const {
+        rect(14, y, 272, 1, line);
+        if (isNearby) {
+            rect(14, y + 6, 24, 22, accent);
+            text("F", 26, y + 7, 17, ink, 1);
+            text(action, 48, y + 7, 18, white);
+        } else text("Move closer to interact", 14, y + 7, 17, muted);
+    }
+};
+}  // namespace hostHud
+
+static void drawHostNameplates(const Ped& me) {
+    if (g_state != State::Idle || !CAM::IS_SCREEN_FADED_IN()) return;
+    const Vector3 player = GET_ENTITY_COORDS(me, FALSE);
+    hostHud::Frame frame;
+    char value[64];
+    const bool expanded = GetTickCount64() < g_careerExpandedUntil;
+    hostHud::Panel career(frame, g_careerHostPed, player, "FIGHT CLUB", "CAREER", 0x70A7FFFFu, expanded ? 202 : 178);
+    if (career.valid) {
+        snprintf(value, sizeof value, "%llu / %llu", static_cast<unsigned long long>(g_careerWins),
+                 static_cast<unsigned long long>(g_careerLosses));
+        career.row(46, "Wins / Losses", value);
+        snprintf(value, sizeof value, "%llu", static_cast<unsigned long long>(g_careerKnockouts));
+        career.row(70, "Knockouts", value);
+        snprintf(value, sizeof value, "%d", g_careerBestTier);
+        career.row(94, "Best tier", value);
+        snprintf(value, sizeof value, "%d", g_careerBestSurvivalWave);
+        career.row(118, "Best survival wave", value);
+        if (expanded) {
+            const double total = double(g_careerWins) + double(g_careerLosses);
+            snprintf(value, sizeof value, "%.1f%%", total ? 100.0 * double(g_careerWins) / total : 0.0);
+            career.row(142, "Win rate", value);
+        }
+        career.key(expanded ? 168 : 144, "View career details", distanceToFeatureHost(me, g_careerHostPed, kCareerHost) <= kHostInteractDist);
+    }
+    hostHud::Panel survival(frame, g_survivalHostPed, player, "FIGHT CLUB", "SURVIVAL", 0xE65B83FFu, 130);
+    if (survival.valid) {
+        survival.row(46, "Format", "Endless waves");
+        snprintf(value, sizeof value, "%d", g_careerBestSurvivalWave);
+        survival.row(70, "Best wave", value);
+        survival.key(96, "Start survival", distanceToFeatureHost(me, g_survivalHostPed, kSurvivalHost) <= kHostInteractDist);
+    }
+    for (int i = 0; i < kVenueCount; ++i) {
+        hostHud::Panel booker(frame, g_organizer[i], player, "FIGHT CLUB", "BOOKER", 0xF5B942FFu, 154);
+        if (!booker.valid) continue;
+        const int tier = g_venueTier[i];
+        snprintf(value, sizeof value, "%d", tier);
+        booker.row(46, "Current tier", value);
+        snprintf(value, sizeof value, "$%lld", static_cast<long long>(tierWager(tier)));
+        booker.row(70, "Wager", value);
+        snprintf(value, sizeof value, "$%lld", static_cast<long long>(tierPrize(tier)));
+        booker.row(94, "Prize", value);
+        booker.key(120, "Start bout", distanceToBooker(me, i) <= kBookerInteractDist);
+    }
+}
+
+static uint32_t hudAlpha(uint32_t color, float opacity) {
+    return (color & 0xFFFFFF00u) | static_cast<uint32_t>((color & 255u) * opacity);
+}
+
+// The game timer stops while the pause menu holds the game. ViceHook's
+// drawing queue is cleared every frame, so skipping draws hides the overlay.
+static bool hudCanDraw() {
+    static int lastGameTime = 0;
+    static uint64_t lastAdvanceAt = 0;
+    const uint64_t now = GetTickCount64();
+    const int gameTime = MISC::GET_GAME_TIMER();
+    if (!lastAdvanceAt || gameTime != lastGameTime) {
+        lastGameTime = gameTime;
+        lastAdvanceAt = now;
+    }
+    if (now - lastAdvanceAt > 150 || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) return false;
+    return CAM::IS_SCREEN_FADED_IN() != FALSE;
+}
+
+static void drawHudNotices() {
+    const uint64_t now = GetTickCount64();
+    for (int i = 0; i < g_noticeCount;) {
+        if (now >= g_notices[i].until) {
+            for (int j = i + 1; j < g_noticeCount; ++j) g_notices[j - 1] = g_notices[j];
+            --g_noticeCount;
+        } else ++i;
+    }
+    hostHud::Frame frame;
+    const float s = frame.scale, w = 382.0f * s / frame.aspect;
+    const float x = .976f - w;
+    float y = .23f;
+    for (int i = g_noticeCount - 1; i >= 0; --i) {
+        const HudNotice& n = g_notices[i];
+        const float opacity = (std::min)(1.0f, float(n.until - now) / 500.0f);
+        const float h = (38.0f + 21.0f * n.lineCount + 10.0f) * s;
+        drawRect(x + 3 * s / frame.aspect, y + 4 * s, w, h, hudAlpha(0x070815AAu, opacity));
+        drawRect(x, y, w, h, hudAlpha(hostHud::ink, opacity));
+        drawRect(x, y, w, 3 * s, hudAlpha(n.accent, opacity));
+        drawRect(x, y + 3 * s, w, 31 * s, hudAlpha(hostHud::bar, opacity));
+        drawText(n.title, x + 14 * s / frame.aspect, y + 8 * s, 17 * s, hudAlpha(n.accent, opacity), 0);
+        for (int j = 0; j < n.lineCount; ++j)
+            drawText(n.lines[j], x + 14 * s / frame.aspect, y + (39 + j * 21) * s,
+                     16 * s, hudAlpha(hostHud::white, opacity), 0);
+        y += h + 7 * s;
+    }
+}
+
+static void drawFightHud(const Ped& me) {
+    if (g_state != State::Fighting) return;
+    hostHud::Frame frame;
+    const float s = frame.scale, sx = s / frame.aspect;
+    const uint32_t accent = g_survivalMode ? 0xE65B83FFu : 0xF5B942FFu;
+    int remaining = 0;
+    for (int i = 0; i < g_fighterCount; ++i)
+        if (g_fighters[i].ped.valid() && !g_fighters[i].down && !g_fighters[i].vacated) ++remaining;
+
+    const float x = .025f, y = .105f, w = 300 * sx, h = 172 * s;
+    auto rect = [&](float u, float v, float rw, float rh, uint32_t c) {
+        drawRect(x + u * sx, y + v * s, rw * sx, rh * s, c);
+    };
+    auto text = [&](const char* t, float u, float v, float size, uint32_t c, int align = 0) {
+        drawText(t, x + u * sx, y + v * s, size * s, c, align);
+    };
+    drawRect(x + 3 * sx, y + 5 * s, w, h, 0x070815AAu);
+    rect(0, 0, 300, 172, hostHud::ink);
+    rect(0, 0, 300, 4, accent);
+    rect(0, 4, 300, 34, hostHud::bar);
+    text("FIGHT CLUB", 14, 10, 20, accent);
+    text(g_survivalMode ? "SURVIVAL" : "LADDER", 286, 12, 15, hostHud::white, 2);
+    char value[48];
+    auto row = [&](float v, const char* label, const char* val) {
+        text(label, 14, v, 18, hostHud::muted);
+        text(val, 286, v - 1, 20, hostHud::white, 2);
+    };
+    if (g_survivalMode) snprintf(value, sizeof value, "%d", g_ladderWave + 1);
+    else snprintf(value, sizeof value, "%d / %d", g_ladderWave + 1, g_ladderTotalWaves);
+    row(46, "Wave", value);
+    snprintf(value, sizeof value, "%d", remaining);
+    row(70, "Fighters left", value);
+    snprintf(value, sizeof value, "$%lld", static_cast<long long>(g_survivalMode ? g_survivalEarned : g_ladderStake));
+    row(94, g_survivalMode ? "Run earnings" : "Wagered", value);
+    if (!g_survivalMode) {
+        snprintf(value, sizeof value, "$%lld", static_cast<long long>(g_ladderStake + tierPrize(g_ladderTier)));
+        row(118, "Total payout", value);
+    } else {
+        snprintf(value, sizeof value, "%d", g_ladderTier);
+        row(118, "Tier", value);
+    }
+    rect(14, 143, 272, 1, hostHud::line);
+    text("PLAYER RULES", 14, 149, 15, hostHud::muted);
+    text(g_survivalMode ? "FISTS + MELEE" : "FISTS ONLY", 286, 148, 17, accent, 2);
+
+    const Vector3 player = GET_ENTITY_COORDS(me, FALSE);
+    for (int i = 0; i < g_fighterCount; ++i) {
+        const Fighter& f = g_fighters[i];
+        if (f.down || f.vacated || !f.ped.valid() || !DOES_ENTITY_EXIST(f.ped) ||
+            !ENTITY::IS_ENTITY_ON_SCREEN(f.ped)) continue;
+        Vector3 pos = GET_ENTITY_COORDS(f.ped, FALSE);
+        const float dz = pos.z - player.z;
+        if (dist2DSq(pos.x, pos.y, player.x, player.y) + dz * dz > 35.0f * 35.0f) continue;
+        pos.z += 1.25f;
+        float cx = 0, cy = 0;
+        if (!GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD(pos, reinterpret_cast<Any>(&cx), reinterpret_cast<Any>(&cy))) continue;
+        const float bw = 126 * sx, bh = 28 * s;
+        const float bx = cx - bw * .5f, by = cy - bh;
+        if (bx < .01f || bx + bw > .99f || by < .01f || cy > .99f) continue;
+        const int hp = (std::clamp)(GET_ENTITY_HEALTH(f.ped), 0, (std::max)(1, f.maxHp));
+        const float fraction = float(hp) / float((std::max)(1, f.maxHp));
+        drawRect(bx, by, bw, bh, 0x101122E8u);
+        char name[32];
+        snprintf(name, sizeof name, "CHALLENGER %02d", i + 1);
+        drawText(name, cx, by + 2 * s, 13 * s, hostHud::white, 1);
+        drawRect(bx + 5 * sx, by + 19 * s, bw - 10 * sx, 5 * s, hostHud::line);
+        if (fraction > 0) drawRect(bx + 5 * sx, by + 19 * s, (bw - 10 * sx) * fraction, 5 * s,
+                                  fraction < .3f ? 0xFF715CFFu : 0x51E6D3FFu);
+    }
+}
+
 // ---- main script fiber -----------------------------------------------------
 static void ScriptMain() {
     // Seed rand() ON THIS THREAD (MSVC's CRT rand seed is thread-local!).
@@ -2594,7 +2711,7 @@ static void ScriptMain() {
     logLine("FightClub: script fiber up — arena booker, career and survival hosts, map marker, 1-6 ped waves, no cops");
 
     bool startupCleanupDone = false;
-    bool loadedToastShown = false;
+    uint64_t nextUpdateAt = 0;
 
     for (;;) {
         const Ped me = GET_PLAYER_PED(-1);
@@ -2604,15 +2721,23 @@ static void ScriptMain() {
             continue;
         }
 
+        if (hudCanDraw()) {
+            drawHostNameplates(me);
+            drawFightHud(me);
+            drawHudNotices();
+        }
+        const uint64_t frameTime = GetTickCount64();
+        if (g_state != State::Fighting && frameTime < nextUpdateAt) {
+            WAIT(0);
+            continue;
+        }
+        nextUpdateAt = frameTime + 120;
+
         if (!startupCleanupDone) {
             startupCleanupDone = true;
             cleanupSessionLeftovers();
             ensureVenueBlips();
             g_lastBlipSyncAt = GetTickCount64();
-        }
-        if (!loadedToastShown) {
-            loadedToastShown = true;
-            notifyPlayer("Fight Club loaded — check the Skull marker on your map and talk to the booker.");
         }
 
         const uint64_t now = GetTickCount64();
@@ -2635,11 +2760,6 @@ static void ScriptMain() {
                     g_survivalPrompted = false;
                     ensureOrganizer(venue, kVenues[venue]);
                     g_lastHostEnsureAt = 0;
-                    char toast[160];
-                    snprintf(toast, sizeof toast,
-                             "Fight Club: %s Tier %d — booker for bouts; survival host for endless melee waves.",
-                             kVenues[venue].name, g_venueTier[venue]);
-                    notifyPlayer(toast);
                 } else if (!g_organizer[venue].valid() || !DOES_ENTITY_EXIST(g_organizer[venue]) ||
                            IS_ENTITY_DEAD(g_organizer[venue])) {
                     ensureOrganizer(venue, kVenues[venue]);
@@ -2689,36 +2809,6 @@ static void ScriptMain() {
                         g_bookerLastTurnAt[venue] = now;
                     }
                 }
-                if (!inVeh && bDist <= kBookerPromptDist && !g_bookerPrompted) {
-                    g_bookerPrompted = true;
-                    const int tier = g_venueTier[venue];
-                    int lo = 1, hi = 2;
-                    tierFighterRange(tier, &lo, &hi);
-                    char prompt[192];
-                    snprintf(prompt, sizeof prompt,
-                             "%s Tier %d: %d-%d fighters/wave | Wager $%lld | Prize $%lld — Press F!",
-                             kVenues[venue].name, tier, lo, hi,
-                             static_cast<long long>(tierWager(tier)),
-                             static_cast<long long>(tierPrize(tier)));
-                    notifyPlayer(prompt);
-                } else if (bDist > kBookerResetDist) {
-                    g_bookerPrompted = false;
-                }
-
-                if (!inVeh && survivalDist <= kHostInteractDist && !g_survivalPrompted) {
-                    g_survivalPrompted = true;
-                    notifyPlayer("Survival host: press F for endless waves — fists and melee weapons only.");
-                } else if (survivalDist > kHostInteractDist + 1.0f) {
-                    g_survivalPrompted = false;
-                }
-
-                if (!inVeh && careerDist <= kHostInteractDist && !g_careerPrompted) {
-                    g_careerPrompted = true;
-                    notifyPlayer("Career record host: press F to view wins, losses, knockouts, best tier, and best survival wave.");
-                } else if (careerDist > kHostInteractDist + 1.0f) {
-                    g_careerPrompted = false;
-                }
-
                 if (g_challenge) {
                     g_challenge = 0;
                     if (!inVeh) {
@@ -2832,7 +2922,6 @@ static void ScriptMain() {
             }
             else {
                 int aliveCount = 0;
-                int newlyDown = 0;
                 const Venue& v = kVenues[g_ladderVenue];
                 for (int i = 0; i < g_fighterCount; ++i) {
                     Fighter& fighter = g_fighters[i];
@@ -2840,7 +2929,6 @@ static void ScriptMain() {
                     if (updateFighter(fighter, me, v, now)) {
                         ++aliveCount;
                     } else if (!wasDown && !fighter.vacated) {  // a slot vacated by a runner is no win
-                        ++newlyDown;
                         ++g_ladderTotalBeaten;
                     }
                 }
@@ -2879,16 +2967,6 @@ static void ScriptMain() {
                             enforcePlayerFists(me, true);
                         }
                     }
-                } else if (newlyDown > 0 && g_fighterCount > 1) {
-                    char msg[128];
-                    if (g_survivalMode) {
-                        snprintf(msg, sizeof msg, "Fighter down — %d left in Survival Wave %d!",
-                                 aliveCount, g_ladderWave + 1);
-                    } else {
-                        snprintf(msg, sizeof msg, "Fighter down — %d left in Wave %d/%d!",
-                                 aliveCount, g_ladderWave + 1, g_ladderTotalWaves);
-                    }
-                    notifyPlayer(msg);
                 }
             }
         }
@@ -2901,7 +2979,7 @@ static void ScriptMain() {
         }
 
         if (g_challenge && g_state != State::Idle) g_challenge = 0;
-        WAIT(g_state == State::Fighting ? 0 : 120);
+        WAIT(0);
     }
 }
 

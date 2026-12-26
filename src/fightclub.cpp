@@ -813,6 +813,7 @@ static int      g_fighterCount = 0;
 
 static uint64_t g_stateAt = 0;
 static uint64_t g_waveAt = 0;
+static uint32_t g_waveGameAt = 0;
 static uint64_t g_lastBlipSyncAt = 0;
 static uint64_t g_lastFistWarnAt = 0;
 static uint64_t g_lastHintAt = 0;
@@ -851,6 +852,7 @@ static int64_t  g_ladderStake = 0;
 // So the group a fighter has fought the player from is remembered and every later wave uses it, and a group
 // fighters only ever ran from is remembered and never chosen again.
 static Hash     g_goodWaveGroup = 0;
+static Hash     g_fightGroup = 0;
 static Hash     g_badWaveGroups[8] = {};
 static int      g_badWaveGroupCount = 0;
 static int      g_replacementsThisWave = 0;
@@ -965,6 +967,14 @@ static void toState(State s) {
     } else {
         g_playerArmedFrames = 0;
         g_bookerPrompted = false;
+        if (s == State::Cooldown && g_fightGroup != 0) {
+            PED::REMOVE_RELATIONSHIP_GROUP(g_fightGroup);
+            g_fightGroup = 0;
+            g_goodWaveGroup = 0;
+            g_badWaveGroupCount = 0;
+            for (Hash& group : g_badWaveGroups) group = 0;
+            logLine("FightClub: removed the private challenger relationship group");
+        }
     }
 }
 
@@ -1701,7 +1711,19 @@ static void rememberBadWaveGroup(Hash g) {
     g_badWaveGroups[g_badWaveGroupCount++ % 8] = g;
 }
 
-static void setupFighter(Fighter& f, const Ped& me, int tier, Hash waveGroup, Hash myGroup) {
+static bool ensureFightGroup() {
+    if (g_fightGroup != 0) return true;
+    Hash group = 0;
+    if (!PED::ADD_RELATIONSHIP_GROUP(static_cast<int>(joaat("FIGHTCLUB_CHALLENGERS")), reinterpret_cast<Any>(&group)) || !group) {
+        logLine("FightClub: could not create private challenger relationship group");
+        return false;
+    }
+    g_fightGroup = group;
+    g_goodWaveGroup = group;
+    return true;
+}
+
+static bool setupFighter(Fighter& f, const Ped& me, int tier, Hash waveGroup, Hash myGroup) {
     f.ability = tierAbility(tier);
     f.maxHp = tierHealth(tier);
     f.prevHp = f.maxHp;
@@ -1722,6 +1744,10 @@ static void setupFighter(Fighter& f, const Ped& me, int tier, Hash waveGroup, Ha
         SET_PED_RELATIONSHIP_GROUP_HASH(f.ped, waveGroup);
     }
     const Hash hisGroup = GET_PED_RELATIONSHIP_GROUP_HASH(f.ped);
+    if (!g_fightGroup || hisGroup != g_fightGroup) {
+        logLine("FightClub: challenger did not enter the private group; refusing to change ambient relationships");
+        return false;
+    }
     // The game resets peds to their model's default group: it must not be the model's own.
     SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(f.ped, hisGroup);
     SET_RELATIONSHIP_BETWEEN_GROUPS(0, hisGroup, hisGroup);   // Companion with fellow challengers
@@ -1792,6 +1818,7 @@ static void setupFighter(Fighter& f, const Ped& me, int tier, Hash waveGroup, Ha
              f.melee && f.meleeName ? f.meleeName : "Fists",
              static_cast<unsigned>(hisGroup), static_cast<unsigned>(ownGroup));
     logLine(line);
+    return true;
 }
 
 // A challenger that ran off, or that won't come to the player, is swapped for a fresh one: at most
@@ -1820,7 +1847,12 @@ static void replaceFighter(Fighter& f, const Ped& me, const Venue& v, const char
     Fighter fresh{};
     if (replace && spawnOneChallenger(v, me, 0, 1, &fresh.ped, fresh.modelName, sizeof fresh.modelName) && fresh.ped.valid()) {
         ++g_replacementsThisWave;
-        setupFighter(fresh, me, g_ladderTier, waveGroup, myGroup);
+        if (!setupFighter(fresh, me, g_ladderTier, waveGroup, myGroup)) {
+            deleteEntity(fresh.ped);
+            f = Fighter{};
+            f.vacated = true;
+            return;
+        }
         f = fresh;
         char line[256];
         snprintf(line, sizeof line,
@@ -1853,6 +1885,7 @@ static void releaseAllFighters() {
 
 static bool spawnWave(const Venue& v, const Ped& me, int tier, int waveNum, int totalWaves) {
     releaseAllFighters();
+    if (!ensureFightGroup()) return false;
     const int wantCount = rollWaveFighterCount(tier);
     const Hash myGroup = GET_PED_RELATIONSHIP_GROUP_HASH(me);
     // The group fighters have fought the player from this session; the first wave of a session has none
@@ -1881,13 +1914,17 @@ static bool spawnWave(const Venue& v, const Ped& me, int tier, int waveNum, int 
     int armedCount = 0;
     const char* firstWeapon = nullptr;
     for (int i = 0; i < g_fighterCount; ++i) {
-        setupFighter(g_fighters[i], me, tier, waveGroup, myGroup);
+        if (!setupFighter(g_fighters[i], me, tier, waveGroup, myGroup)) {
+            releaseAllFighters();
+            return false;
+        }
         if (g_fighters[i].melee) {
             ++armedCount;
             if (!firstWeapon) firstWeapon = g_fighters[i].meleeName;
         }
     }
     g_waveAt = GetTickCount64();
+    g_waveGameAt = static_cast<uint32_t>(MISC::GET_GAME_TIMER());
 
     char msg[192];
     if (totalWaves <= 0 && armedCount == 0) {
@@ -2177,8 +2214,11 @@ static int hostFleeing(const Ped& h) {
 static bool updateFighter(Fighter& f, const Ped& me, const Venue& v, uint64_t now) {
     if (f.down || f.vacated) return false;
     if (!f.ped.valid() || !DOES_ENTITY_EXIST(f.ped)) {
-        f.down = true;
-        f.outAt = now;
+        // A missing entity is not a knockout. Do not award a win for it.
+        f.vacated = true;
+        char line[128];
+        snprintf(line, sizeof line, "FightClub: challenger %s disappeared without a knockout", f.modelName);
+        logLine(line);
         return false;
     }
 
@@ -2907,8 +2947,9 @@ static void ScriptMain() {
                 releaseAllFighters();
                 toState(State::Cooldown);
             }
-            else if (now - g_waveAt > kWaveTimeoutMs) {
+            else if (static_cast<uint32_t>(MISC::GET_GAME_TIMER()) - g_waveGameAt > kWaveTimeoutMs) {
                 const bool survival = g_survivalMode;
+                logLine("FightClub: wave timed out during active game time; voiding bout");
                 const bool refunded = refundStake(me, "void: wave timed out");
                 if (survival) {
                     char msg[128];
@@ -2935,6 +2976,20 @@ static void ScriptMain() {
                 clearDownedFighters(now);  // one that is out is removed when it's up, or kRemoveDownedMs after it went down
 
                 if (aliveCount == 0) {
+                    bool incomplete = false;
+                    for (int i = 0; i < g_fighterCount; ++i)
+                        if (g_fighters[i].vacated) incomplete = true;
+                    if (incomplete) {
+                        logLine("FightClub: wave ended with an unscored missing challenger; voiding bout");
+                        const bool refunded = refundStake(me, "bout void: incomplete wave");
+                        notifyPlayer(refunded ? "Bout voided. A challenger disappeared or left. Wager returned."
+                                              : "Bout voided. Wager retained for recovery.");
+                        releaseAllFighters();
+                        g_survivalMode = false;
+                        toState(State::Cooldown);
+                        WAIT(0);
+                        continue;
+                    }
                     ++g_ladderWave;
                     if (g_survivalMode) {
                         paySurvivalWave(me);

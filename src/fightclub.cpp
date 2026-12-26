@@ -3051,7 +3051,14 @@ static BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
         srand(GetTickCount());
         DisableThreadLibraryCalls(module);
         keyboardHandlerRegister(OnKey);
-        scriptRegister(module, ScriptMain);
+        scriptRegister(module, [](){
+        // Some hosts start fibers before the native table is populated.
+        // Bound the delay for hosts without this particular timer hash.
+        for (int tries=0; tries<120 && !nativeExists(0x582C0998B0981713ull); ++tries)
+            scriptWait(0);
+        logLine("FightClub: runner preview entering ScriptMain");
+        ScriptMain();
+    });
     } else if (reason == DLL_PROCESS_DETACH) {
         scriptUnregister(module);
         keyboardHandlerUnregister(OnKey);
